@@ -15,7 +15,7 @@
   // --- Configuration ---
   const TOTAL_FRAMES = 300;
   const FRAME_PREFIX = 'frames/ezgif-frame-';
-  const FRAME_EXT = '.jpg';
+  const FRAME_EXT = '.webp';
 
   // --- DOM Elements ---
   const canvas = document.getElementById('animation-canvas');
@@ -49,30 +49,52 @@
   let trackTop = 0;
   let maxScroll = 1;
   let lastTime = 0;
+  let rafId = null;
+  let sectionMetrics = [];
 
   /**
-   * Generates formatted frame path: frames/ezgif-frame-001.jpg
+   * Maps duplicate 30fps pulldown frames to their identical preceding canonical frame
+   */
+  function getCanonicalIndex(index) {
+    const safe = Math.max(0, Math.min(TOTAL_FRAMES - 1, index));
+    if (safe >= 12 && safe % 5 === 2) {
+      return safe - 1;
+    }
+    return safe;
+  }
+
+  /**
+   * Generates formatted frame path: frames/ezgif-frame-001.webp
    */
   function getFramePath(index) {
-    const numStr = String(index + 1).padStart(3, '0');
+    const canonical = getCanonicalIndex(index);
+    const numStr = String(canonical + 1).padStart(3, '0');
     return `${FRAME_PREFIX}${numStr}${FRAME_EXT}`;
   }
 
   /**
-   * Pre-calculates scroll track dimensions to eliminate layout thrashing during scroll
+   * Pre-calculates scroll track and section dimensions to eliminate layout thrashing during scroll
    */
   function measureTrack() {
-    if (!scrollTrack) return;
-    const rect = scrollTrack.getBoundingClientRect();
-    trackTop = rect.top + window.scrollY;
-    maxScroll = Math.max(1, rect.height - window.innerHeight);
+    if (scrollTrack) {
+      const rect = scrollTrack.getBoundingClientRect();
+      trackTop = rect.top + window.scrollY;
+      maxScroll = Math.max(1, rect.height - window.innerHeight);
+    }
+    sectionMetrics = Array.from(sections).map(sec => ({
+      id: sec.getAttribute('id'),
+      top: sec.offsetTop,
+      height: sec.offsetHeight
+    }));
   }
 
   /**
-   * Adjusts canvas dimensions for high-DPI (Retina) displays with high-fidelity smoothing
+   * Adjusts canvas dimensions for high-DPI displays with mobile fill-rate capping
    */
   function resizeCanvas() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (!canvas || !ctx) return;
+    const maxDpr = window.innerWidth <= 768 ? 1.5 : 2;
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
     const displayWidth = window.innerWidth;
     const displayHeight = window.innerHeight;
 
@@ -83,7 +105,7 @@
       canvas.width = targetW;
       canvas.height = targetH;
       ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
+      ctx.imageSmoothingQuality = window.innerWidth <= 768 ? 'medium' : 'high';
       lastDrawnIndex = -1;
       drawFrame(Math.round(currentFrame));
     }
@@ -93,19 +115,20 @@
    * Fast canvas draw with object-fit cover math and fallback to nearest cached frame
    */
   function drawFrame(index) {
-    const safeIndex = Math.max(0, Math.min(TOTAL_FRAMES - 1, index));
+    if (!canvas || !ctx) return;
+    const safeIndex = getCanonicalIndex(index);
     let img = images[safeIndex];
 
     if (!img || !img.complete || img.naturalWidth === 0) {
-      // Find nearest loaded frame as graceful fallback so playback never drops out
-      for (let offset = 1; offset < 25; offset++) {
-        const prev = safeIndex - offset;
-        if (prev >= 0 && images[prev] && images[prev].complete && images[prev].naturalWidth > 0) {
+      // Find nearest loaded canonical frame as graceful fallback
+      for (let offset = 1; offset < 45; offset++) {
+        const prev = getCanonicalIndex(safeIndex - offset);
+        if (images[prev] && images[prev].complete && images[prev].naturalWidth > 0) {
           img = images[prev];
           break;
         }
-        const next = safeIndex + offset;
-        if (next < TOTAL_FRAMES && images[next] && images[next].complete && images[next].naturalWidth > 0) {
+        const next = getCanonicalIndex(safeIndex + offset);
+        if (images[next] && images[next].complete && images[next].naturalWidth > 0) {
           img = images[next];
           break;
         }
@@ -115,8 +138,8 @@
 
     const cWidth = canvas.width;
     const cHeight = canvas.height;
-    const imgWidth = img.naturalWidth || 1920;
-    const imgHeight = img.naturalHeight || 1080;
+    const imgWidth = img.naturalWidth || 1280;
+    const imgHeight = img.naturalHeight || 720;
 
     const hRatio = cWidth / imgWidth;
     const vRatio = cHeight / imgHeight;
@@ -132,72 +155,136 @@
   }
 
   /**
-   * Preload 300 image frames asynchronously
+   * Progressive, bandwidth-aware frame preloader with non-blocking fast boot
    */
   function preloadImages() {
-    let completed = 0;
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    const isSaveData = Boolean(conn && conn.saveData);
+    const isSlowNet = Boolean(conn && /(2g|slow-2g)/i.test(conn.effectiveType || ''));
+    const isMobile = window.innerWidth <= 768;
 
-    function checkProgress() {
-      loadedCount = completed;
-      const percent = Math.floor((completed / TOTAL_FRAMES) * 100);
+    const bootIndices = [0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 299].map(getCanonicalIndex);
+    const uniqueBoot = Array.from(new Set(bootIndices));
+    const bootTarget = Math.min(6, uniqueBoot.length);
 
-      if (loaderBar) loaderBar.style.width = `${percent}%`;
-      if (loaderPercent) loaderPercent.textContent = `${percent}%`;
-      if (loaderCount) loaderCount.textContent = `${completed} / ${TOTAL_FRAMES} FRAMES`;
+    let bootCompleted = 0;
+    const queued = new Set();
 
-      if (completed >= TOTAL_FRAMES) {
-        onAllLoaded();
-      }
-    }
-
-    function onAllLoaded() {
+    function finishBoot() {
       if (isReady) return;
       isReady = true;
+      if (loaderBar) loaderBar.style.width = '100%';
+      if (loaderPercent) loaderPercent.textContent = '100%';
       setTimeout(() => {
         if (loader) loader.classList.add('hidden');
         measureTrack();
         updateScrollTarget();
         drawFrame(Math.round(currentFrame));
-      }, 250);
+        startLoop();
+      }, 140);
     }
 
-    // Safety fallback so UI never stays stuck
-    setTimeout(() => {
-      if (!isReady && completed >= 30) {
-        onAllLoaded();
+    function updateBootProgress() {
+      const pct = Math.min(100, Math.floor((bootCompleted / bootTarget) * 100));
+      if (loaderBar) loaderBar.style.width = `${pct}%`;
+      if (loaderPercent) loaderPercent.textContent = `${pct}%`;
+      if (loaderCount) loaderCount.textContent = `${Math.min(bootCompleted, bootTarget)} / ${bootTarget} KEYFRAMES`;
+      if (bootCompleted >= bootTarget && images[0] && images[0].complete) {
+        finishBoot();
       }
-    }, 4500);
+    }
 
-    // Load first frame immediately
-    const firstImg = new Image();
-    firstImg.src = getFramePath(0);
-    images[0] = firstImg;
-    firstImg.onload = () => {
-      completed++;
-      checkProgress();
-      drawFrame(0);
-      if ('decode' in firstImg) firstImg.decode().catch(() => {});
-    };
-    firstImg.onerror = () => {
-      completed++;
-      checkProgress();
-    };
+    // Hard safety fallback so the preloader never blocks first paint beyond ~750ms
+    setTimeout(finishBoot, 750);
 
-    // Load remaining frames in background
-    for (let i = 1; i < TOTAL_FRAMES; i++) {
+    function loadSingleFrame(canonicalIdx, isBoot, onDone) {
+      if (images[canonicalIdx]) {
+        if (onDone) onDone();
+        return;
+      }
       const img = new Image();
-      img.src = getFramePath(i);
-      images[i] = img;
+      img.decoding = 'async';
+      images[canonicalIdx] = img;
 
-      img.onload = () => {
-        completed++;
-        checkProgress();
-        if ('decode' in img) img.decode().catch(() => {});
+      const handleFinish = (ok) => {
+        loadedCount++;
+        if (ok && canonicalIdx === 0) {
+          drawFrame(0);
+        }
+        if (isBoot) {
+          bootCompleted++;
+          updateBootProgress();
+        }
+        if (onDone) onDone();
       };
-      img.onerror = () => {
-        completed++;
-        checkProgress();
-      };
+
+      img.onload = () => handleFinish(true);
+      img.onerror = () => handleFinish(false);
+      img.src = getFramePath(canonicalIdx);
+    }
+
+    function runQueue(indices, concurrency, onAllDone) {
+      let cursor = 0;
+      let active = 0;
+
+      function next() {
+        if (cursor >= indices.length) {
+          if (active === 0 && onAllDone) onAllDone();
+          return;
+        }
+        while (active < concurrency && cursor < indices.length) {
+          const idx = indices[cursor++];
+          active++;
+          loadSingleFrame(idx, false, () => {
+            active--;
+            next();
+          });
+        }
+      }
+      next();
+    }
+
+    // Wave 0 & 1: Load frame 0 immediately + boot keyframes
+    uniqueBoot.forEach(idx => {
+      queued.add(idx);
+      loadSingleFrame(idx, true);
+    });
+
+    // Wave 2: Scrubbing keyframes (stride 6 on slow/save-data, 3 on mobile, 3 first pass on desktop)
+    const stride = (isSaveData || isSlowNet) ? 6 : 3;
+    const wave2 = [];
+    for (let i = 0; i < TOTAL_FRAMES; i += stride) {
+      const c = getCanonicalIndex(i);
+      if (!queued.has(c)) {
+        queued.add(c);
+        wave2.push(c);
+      }
+    }
+
+    const startWave2 = () => {
+      const wave2Concurrency = isMobile ? 4 : 6;
+      runQueue(wave2, wave2Concurrency, () => {
+        // Wave 3 (desktop fast connection only): fill in remaining unique frames gently
+        if (!isMobile && !isSaveData && !isSlowNet) {
+          const wave3 = [];
+          for (let i = 0; i < TOTAL_FRAMES; i++) {
+            const c = getCanonicalIndex(i);
+            if (!queued.has(c)) {
+              queued.add(c);
+              wave3.push(c);
+            }
+          }
+          if (wave3.length > 0) {
+            runQueue(wave3, 4);
+          }
+        }
+      });
+    };
+
+    if (document.readyState === 'complete') {
+      setTimeout(startWave2, 120);
+    } else {
+      window.addEventListener('load', () => setTimeout(startWave2, 80), { once: true });
     }
   }
 
@@ -209,6 +296,7 @@
     const currentScroll = Math.max(0, Math.min(maxScroll, window.scrollY - trackTop));
     const progress = currentScroll / maxScroll;
     targetFrame = progress * (TOTAL_FRAMES - 1);
+    startLoop();
   }
 
   /**
@@ -249,24 +337,38 @@
     }
   }
 
+  function startLoop() {
+    if (rafId !== null) return;
+    lastTime = 0;
+    rafId = requestAnimationFrame(tick);
+  }
+
   /**
-   * Main RAF Render Loop with Delta-Time Normalized Sub-Pixel Smoothing
+   * Main RAF Render Loop with idle/offscreen auto-pause to save mobile battery & CPU
    */
   function tick(timestamp) {
+    rafId = null;
+
+    // Pause heavy canvas work once user scrolls well past the hero track
+    if (window.scrollY > trackTop + maxScroll + window.innerHeight * 1.25) {
+      return;
+    }
+
     if (!lastTime) lastTime = timestamp;
     const dt = Math.min((timestamp - lastTime) / 1000, 0.1);
     lastTime = timestamp;
 
     // Delta-time normalized exponential smoothing for consistent feel across 60Hz - 240Hz
     const diff = targetFrame - currentFrame;
-    if (Math.abs(diff) < 0.004) {
+    const settling = Math.abs(diff) >= 0.004;
+    if (!settling) {
       currentFrame = targetFrame;
     } else {
       const decay = 1 - Math.exp(-7.2 * dt);
       currentFrame += diff * decay;
     }
 
-    const frameToDraw = Math.round(currentFrame);
+    const frameToDraw = getCanonicalIndex(Math.round(currentFrame));
 
     if (frameToDraw !== lastDrawnIndex) {
       drawFrame(frameToDraw);
@@ -275,7 +377,9 @@
     const currentProgress = currentFrame / (TOTAL_FRAMES - 1);
     updateNarrativePanels(currentProgress);
 
-    requestAnimationFrame(tick);
+    if (settling) {
+      rafId = requestAnimationFrame(tick);
+    }
   }
 
   // --- Scroll & Window Events ---
@@ -319,23 +423,26 @@
 
 // --- Active Nav ScrollSpy (Home, About, Experience, Projects, Contact) ---
   const sections = document.querySelectorAll('main#home, section#about, section#experience, section#projects, section#contact');
+  let navScrollScheduled = false;
 
   function updateActiveNav() {
-    const scrollPos = window.scrollY + 250;
-    sections.forEach(sec => {
-      const top = sec.offsetTop;
-      const height = sec.offsetHeight;
-      const id = sec.getAttribute('id');
-
-      if (scrollPos >= top && scrollPos < top + height) {
-        navLinks.forEach(link => {
-          link.classList.toggle('active', link.getAttribute('href') === `#${id}`);
-        });
-      }
+    if (navScrollScheduled) return;
+    navScrollScheduled = true;
+    requestAnimationFrame(() => {
+      navScrollScheduled = false;
+      const scrollPos = window.scrollY + 250;
+      sectionMetrics.forEach(sec => {
+        if (scrollPos >= sec.top && scrollPos < sec.top + sec.height) {
+          navLinks.forEach(link => {
+            link.classList.toggle('active', link.getAttribute('href') === `#${sec.id}`);
+          });
+        }
+      });
     });
   }
 
   window.addEventListener('scroll', updateActiveNav, { passive: true });
+  window.addEventListener('load', measureTrack, { once: true });
 
   // Immediately highlight clicked nav link
   navLinks.forEach(link => {
@@ -357,7 +464,7 @@
         <div class="personas-grid">
           <div class="persona-card">
             <div class="persona-header">
-              <img src="images/kavini.jpg" alt="Kavini Perera" class="persona-avatar">
+              <img src="images/kavini.webp" alt="Kavini Perera" class="persona-avatar">
               <div>
                 <h4 class="persona-name">Kavini Perera</h4>
                 <p class="persona-role">20 | University student, part-time tutor</p>
@@ -386,7 +493,7 @@
 
           <div class="persona-card">
             <div class="persona-header">
-              <img src="images/fernando.jpg" alt="Nadeesha Fernando" class="persona-avatar">
+              <img src="images/fernando.webp" alt="Nadeesha Fernando" class="persona-avatar">
               <div>
                 <h4 class="persona-name">Nadeesha Fernando</h4>
                 <p class="persona-role">32 | Working mother, daily commuter</p>
@@ -493,7 +600,7 @@
         <div class="timeline-steps-grid">
           <div class="timeline-card">
             <div class="step-num gradient-text">01</div>
-            <img src="images/art1.jpeg" alt="Ideation" class="step-img">
+            <img src="images/art1.webp" alt="Ideation" class="step-img">
             <h4>Ideation & Brainstorming</h4>
             <p>Crafting a design concept addressing women's safety in Sri Lanka through user journeys and UI screen flows.</p>
             <a href="https://drive.google.com/file/d/10Jjde5mq1fGtWr05hW3maAJrEfUgW5Li/view?usp=sharing" target="_blank" rel="noopener noreferrer" class="step-btn">Watch Video →</a>
@@ -501,7 +608,7 @@
 
           <div class="timeline-card">
             <div class="step-num gradient-text">02</div>
-            <img src="images/art02.png" alt="Wireframes" class="step-img">
+            <img src="images/art02.webp" alt="Wireframes" class="step-img">
             <h4>Wireframes & User Flows</h4>
             <p>Mapping empathetic user flows, user personas, and iterative wireframes for seamless interaction.</p>
             <a href="https://www.figma.com/design/rDpoYLiyumW57abNtUzfch/Team-Valkyries?node-id=0-1&t=w7BeLAMUy0g0Xyce-1" target="_blank" rel="noopener noreferrer" class="step-btn">View Figma Design →</a>
@@ -509,7 +616,7 @@
 
           <div class="timeline-card">
             <div class="step-num gradient-text">03</div>
-            <img src="images/auracover.png" alt="UI Prototype" class="step-img">
+            <img src="images/auracover.webp" alt="UI Prototype" class="step-img">
             <h4>UI Design & Prototype</h4>
             <p>Building high-fidelity UI screens and interactive clickable prototypes with focus on usability and aesthetics.</p>
             <a href="https://drive.google.com/drive/folders/16r3xfVhaDDUnrObt-lzNXKwb0G19TZrg?usp=drive_link" target="_blank" rel="noopener noreferrer" class="step-btn">View Prototype Files →</a>
@@ -517,7 +624,7 @@
 
           <div class="timeline-card">
             <div class="step-num gradient-text">04</div>
-            <img src="images/art3.png" alt="Presentation Day" class="step-img">
+            <img src="images/art3.webp" alt="Presentation Day" class="step-img">
             <h4>Presentation Day</h4>
             <p>Pitching the prototype, defending the UX decisions, and answering judge questions on technical feasibility.</p>
             <a href="https://docs.google.com/presentation/d/11Rq89KOcaC7DY6ABPlRbTl3W7ESNxXFIoxAJbNwt1Ig/edit?usp=sharing" target="_blank" rel="noopener noreferrer" class="step-btn">Watch Slides →</a>
@@ -525,7 +632,7 @@
 
           <div class="timeline-card trophy-card">
             <div class="step-num gradient-text">🏆 05</div>
-            <img src="images/my4.jpg" alt="Victory Moment" class="step-img">
+            <img src="images/my4.webp" alt="Victory Moment" class="step-img">
             <h4>Championship Victory</h4>
             <p>Awarded 1st Place at Artemia 1.0 Designathon 2025! A landmark validation of design thinking and perseverance.</p>
           </div>
@@ -583,7 +690,7 @@
               </a>
             </div>
           </div>
-          <img src="images/petcare.png" alt="PawCare App Hero Showcase" class="cs-hero-img">
+          <img src="images/petcare.webp" alt="PawCare App Hero Showcase" class="cs-hero-img">
         </div>
 
         <div class="cs-block cs-two-col">
@@ -656,15 +763,15 @@
           <div class="cs-screens-grid">
             <!-- Swap src paths below with your individual exported Figma frames -->
             <div class="cs-screen-card">
-              <img src="images/petcare.png" alt="PawCare Welcome & Sign In Screen">
+              <img src="images/petcare.webp" alt="PawCare Welcome & Sign In Screen">
               <p class="cs-screen-caption">Welcome &amp; Sign In Flow</p>
             </div>
             <div class="cs-screen-card">
-              <img src="images/petcare.png" alt="PawCare Pet Health Overview">
+              <img src="images/petcare.webp" alt="PawCare Pet Health Overview">
               <p class="cs-screen-caption">Pet Profile &amp; Care Summary</p>
             </div>
             <div class="cs-screen-card">
-              <img src="images/petcare.png" alt="PawCare Routine Reminders">
+              <img src="images/petcare.webp" alt="PawCare Routine Reminders">
               <p class="cs-screen-caption">Routines &amp; Reminders</p>
             </div>
           </div>
@@ -755,7 +862,7 @@
           phase: "PHASE I: THE SPARK",
           title: "Ideation & Problem Discovery",
           lore: "The quest ignited with a vital mission: protecting women across Sri Lanka. Our squad brainstormed empathetic user journeys and innovative emergency interaction models.",
-          image: "images/art1.jpeg",
+          image: "images/art1.webp",
           actionHtml: '<a href="https://drive.google.com/file/d/10Jjde5mq1fGtWr05hW3maAJrEfUgW5Li/view?usp=sharing" target="_blank" rel="noopener noreferrer" class="action-btn-primary">Watch Ideation Video ↗</a>'
         },
         {
@@ -767,7 +874,7 @@
           phase: "PHASE II: EMPATHY FORGE",
           title: "Wireframes, Flows & Personas",
           lore: "Venturing deeper into user psychology under panic. We mapped seamless flows and sketched low-cognitive-load wireframes so help is never more than a gesture away.",
-          image: "images/art02.png",
+          image: "images/art02.webp",
           actionHtml: '<a href="https://www.figma.com/design/rDpoYLiyumW57abNtUzfch/Team-Valkyries?node-id=0-1&t=w7BeLAMUy0g0Xyce-1" target="_blank" rel="noopener noreferrer" class="action-btn-primary">View Figma Design Canvas ↗</a>'
         },
         {
@@ -779,7 +886,7 @@
           phase: "PHASE III: THE WEARABLE FORGE",
           title: "UI Design & Smart Ring Sync",
           lore: "Forged high-fidelity UI screens synchronized with an innovative wearable Smart Ring panic trigger, giving users discreet protection wherever they walk.",
-          image: "images/auracover.png",
+          image: "images/auracover.webp",
           actionHtml: '<a href="https://drive.google.com/drive/folders/16r3xfVhaDDUnrObt-lzNXKwb0G19TZrg?usp=drive_link" target="_blank" rel="noopener noreferrer" class="action-btn-primary">Explore Prototype Files ↗</a>'
         },
         {
@@ -791,7 +898,7 @@
           phase: "PHASE IV: JUDGES ARENA",
           title: "Presentation Day & Defense",
           lore: "Stepped onto the presentation stage before industry judges and academia. Defended our UX methodology, technical feasibility, and human impact.",
-          image: "images/art3.png",
+          image: "images/art3.webp",
           actionHtml: '<a href="https://docs.google.com/presentation/d/11Rq89KOcaC7DY6ABPlRbTl3W7ESNxXFIoxAJbNwt1Ig/edit?usp=sharing" target="_blank" rel="noopener noreferrer" class="action-btn-primary">View Pitch Slide Deck ↗</a>'
         },
         {
@@ -803,7 +910,7 @@
           phase: "PHASE V: GRAND VICTORY",
           title: "Crown of Champions: 1st Place",
           lore: "Crowned 1st Place Champions of Artemia 1.0 Designathon (2025)! Hard work, sleepless nights, and relentless design passion culminated in trophy glory and LKR 30,000 award.",
-          image: "images/my4.jpg",
+          image: "images/my4.webp",
           actionHtml: '<span class="pill-badge" style="background: rgba(245, 158, 11, 0.2); border-color: #f59e0b; color: #f59e0b;">🏆 1ST PLACE CHAMPIONS // USJ 2025</span>'
         }
       ]
@@ -832,7 +939,7 @@
           phase: "PHASE I: CITADEL ARRIVAL",
           title: "Representing at Microsoft Sri Lanka",
           lore: "Arrived at Microsoft Sri Lanka HQ as an official participant for Microsoft Champs June 2025. Trained machine learning vision models with Azure Custom Vision.",
-          image: "images/achievements/2mq.jpg",
+          image: "images/achievements/2mq.webp",
           actionHtml: '<span class="pill-badge">Azure Custom Vision & Cloud AI</span>'
         },
         {
@@ -844,7 +951,7 @@
           phase: "PHASE II: DEEP DIVE SESSION",
           title: "Official Tech Session & Cloud Learning",
           lore: "Immersed in deep architectural sessions, exploring Microsoft's enterprise AI suite, networking with passionate developers, and gaining insights for the future.",
-          image: "images/achievements/3mq.jpg",
+          image: "images/achievements/3mq.webp",
           actionHtml: '<span class="pill-badge">AI Architecture & Community</span>'
         },
         {
@@ -856,7 +963,7 @@
           phase: "PHASE III: VICTORY TOKEN",
           title: "Champs Quiz Arena Winner",
           lore: "Emerged victorious in the Microsoft Champs Quiz 2025! Awarded the official Microsoft recognition token and celebratory gift.",
-          image: "images/achievements/1mq.jpg",
+          image: "images/achievements/1mq.webp",
           actionHtml: '<span class="pill-badge" style="background: rgba(16, 185, 129, 0.2); border-color: #10b981; color: #10b981;">🏆 Champs Quiz Winner June 2025</span>'
         }
       ]
@@ -1158,7 +1265,7 @@
           <div class="logo-pedestal-rings"></div>
           
           <div class="logo-floating-disc">
-            <img src="images/achievements/logoicts.jpg" alt="ICT Society Official Logo" class="logo-emblem-img">
+            <img src="images/achievements/logoicts.webp" alt="ICT Society Official Logo" class="logo-emblem-img">
           </div>
         </div>
 
@@ -1196,7 +1303,7 @@
           </div>
 
           <div style="margin-top: 14px; display: flex; gap: 12px;">
-            <a href="images/achievements/logoicts.jpg" target="_blank" rel="noopener noreferrer" class="action-btn-primary">
+            <a href="images/achievements/logoicts.webp" target="_blank" rel="noopener noreferrer" class="action-btn-primary">
               View High-Resolution Crest ↗
             </a>
           </div>
@@ -1257,7 +1364,7 @@
   resizeCanvas();
   updateScrollTarget();
   preloadImages();
-  requestAnimationFrame(tick);
+  startLoop();
 
   // =========================================
 // MOBILE NAVIGATION TOGGLE
